@@ -1,0 +1,11 @@
+reference/
+.build/
+build/
+.DS_Store
+*.app
+*.log
+*.cstemp
+*.icloud
+*.swp
+.swiftpm/
+Package.resolved

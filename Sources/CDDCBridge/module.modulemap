@@ -1,0 +1,5 @@
+module CDDCBridge [system] {
+    header "include/CDDCBridge.h"
+    link "IOKit"
+    export *
+}
