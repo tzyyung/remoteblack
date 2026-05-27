@@ -103,6 +103,39 @@ final class DisplayController {
         workQueue.sync { performRestore() }
     }
 
+    /// Called once at launch, before session monitoring starts. If a blank
+    /// snapshot is on disk (we were blanked when the process died), replay it
+    /// exactly and clear it — this is the crash-recovery path, since a
+    /// SIGKILL while blanked leaves gamma=0 with no chance to restore. With
+    /// no snapshot there is nothing to recover, so we touch nothing.
+    func restoreOnLaunch() {
+        workQueue.sync {
+            guard let snap = snapshotStore.load() else { return }
+            performRefresh()
+            let active = Set(activeDisplayIDs())
+            var restoredAnyGamma = false
+            for dg in snap.gamma where active.contains(dg.displayID) {
+                if applyGamma(dg.table, to: dg.displayID) {
+                    restoredAnyGamma = true
+                    log("launch-restore: gamma #\(dg.displayID) replayed")
+                }
+            }
+            // If the snapshot expected gamma restores but none landed (e.g.
+            // display IDs changed after a reboot), panels may be stuck black —
+            // reset to the calibrated profile as a safety net.
+            if !snap.gamma.isEmpty && !restoredAnyGamma {
+                CGDisplayRestoreColorSyncSettings()
+                log("launch-restore: gamma replay failed, ColorSync reset")
+            }
+            for db in snap.displayServicesBrightness where active.contains(db.displayID) {
+                _ = DisplayServicesSetBrightness(db.displayID, Float(db.normalized))
+                log("launch-restore: DS #\(db.displayID) → \(db.normalized)")
+            }
+            // DDC launch restore is added together with DDC mode.
+            snapshotStore.clear()
+        }
+    }
+
     // MARK: - Internals (run on workQueue)
 
     private func performRefresh() {

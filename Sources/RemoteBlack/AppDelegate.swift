@@ -12,12 +12,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isBlanked = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Safety net: if a previous run died (crash, SIGKILL, force quit)
-        // while gamma was set to black, the user would be stuck staring
-        // at a dark screen with no obvious way out. Always reset the
-        // calibration on launch. Cheap to call, no-op when gamma was
-        // already at default.
-        CGDisplayRestoreColorSyncSettings()
+        // Crash recovery: if a previous run died (SIGKILL, force quit) while
+        // blanked, gamma is still 0 and the user is stuck on a dark screen.
+        // restoreOnLaunch replays the persisted pre-blank snapshot exactly
+        // (no-op when there's no snapshot, i.e. last exit was clean).
+        // Runs BEFORE session monitoring starts, so we restore first and let
+        // detection re-blank only if a session is actually active.
+        display.restoreOnLaunch()
         installSignalHandlers()
 
         menuBar = MenuBarController(
