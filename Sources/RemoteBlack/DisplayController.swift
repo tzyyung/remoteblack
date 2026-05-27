@@ -1,26 +1,27 @@
 import Foundation
 import CoreGraphics
 import CDDCBridge
+import RemoteBlackCore
 
-/// High-level brightness control abstracting over the protocols macOS
-/// uses to talk to displays. We pick a strategy per-display:
+/// Blanks the local display(s) while keeping the remote viewer's image
+/// intact, and restores the user's *exact* pre-blank state afterwards.
 ///
-/// - **Built-in Apple panels** → `DisplayServices` (real backlight off).
-/// - **External monitors** → DDC *and* gamma table together. DDC turns
-///   off the backlight when it works; gamma blanks the framebuffer
-///   output, which works even when DDC is silently swallowed by a USB-C
-///   → HDMI adapter (a real situation on this user's dev machine).
+/// Two modes (see `BlankMode`, persisted in UserDefaults):
+/// - **gammaOnly (default)** — blank by setting a host-side gamma table to
+///   0. Never touches a monitor's hardware (DDC) brightness, so there is
+///   nothing on the monitor that can be left wrong. Built-in Apple panels
+///   use DisplayServices (fast, exact, reliably restorable).
+/// - **ddcBacklightOff** — additionally turn external backlights off via
+///   DDC for a truly dark panel; the pre-blank DDC brightness is captured
+///   and written back on restore. (Layered in a later step.)
 ///
-/// Why both for externals: DDC is the "right" answer (true backlight
-/// off, lower power) but unreliable in the wild — cheap adapters strip
-/// the I²C channel and writes return IOReturn=0 without ever reaching
-/// the panel. Gamma is the safety net: it's a public Quartz API that
-/// always works because the GPU applies it on the host side. Screen
-/// capture APIs (ScreenCaptureKit / CGDisplayStream) read the
-/// framebuffer *before* gamma is applied, so remote viewers in
-/// TeamViewer / Screen Sharing should still see the original image —
-/// that's the whole point of preferring gamma over a black overlay
-/// window.
+/// Remote visibility: screen-capture APIs read the framebuffer *before* the
+/// gamma LUT is applied, so gamma=0 makes the physical panel black while
+/// TeamViewer / Screen Sharing still see the original image.
+///
+/// Restore is exact: the gamma table captured before blanking is replayed
+/// via `CGSetDisplayTransferByTable`, rather than resetting to the
+/// calibrated ColorSync profile (which would drop any custom gamma).
 final class DisplayController {
     private enum Target {
         case ddc(IOAVService)
@@ -33,25 +34,17 @@ final class DisplayController {
         let label: String
     }
 
-    private struct GammaTable {
-        let red: [CGGammaValue]
-        let green: [CGGammaValue]
-        let blue: [CGGammaValue]
-    }
-
-    private let defaults = UserDefaults.standard
-    private let savedBrightnessKey = "savedBrightnessNormalized"
+    private let modeStore = BlankModeStore()
+    private var mode: BlankMode { modeStore.mode }
 
     private let workQueue = DispatchQueue(label: "com.anson.RemoteBlack.display",
                                           qos: .userInitiated)
     private var targets: [TargetInfo] = []
-    private var savedNormalizedBrightness: Double
     private var savedGamma: [CGDirectDisplayID: GammaTable] = [:]
+    private var savedDSBrightness: [CGDirectDisplayID: Double] = [:]
     private var reconfigCallbackInstalled = false
 
     init() {
-        let stored = defaults.double(forKey: savedBrightnessKey)
-        self.savedNormalizedBrightness = stored > 0.01 ? stored : 0.5
         workQueue.sync { performRefresh() }
         installReconfigCallback()
     }
@@ -69,16 +62,25 @@ final class DisplayController {
                 DispatchQueue.main.async { completion?() }
                 return
             }
+            // Capture exact pre-blank state BEFORE we change anything. The
+            // per-id guards inside these ensure we never overwrite a good
+            // snapshot with an already-blacked table on a repeated blank.
             self.snapshotCurrentBrightness()
             self.snapshotCurrentGamma()
-            let t1 = Date()
-            self.log(String(format: "blank: refresh+snapshot took %.0fms",
-                            t1.timeIntervalSince(t0) * 1000))
-            self.writeAllParallel(normalized: 0.0, label: "blank")
-            let t2 = Date()
-            self.log(String(format: "blank: write took %.0fms, total %.0fms",
-                            t2.timeIntervalSince(t1) * 1000,
-                            t2.timeIntervalSince(t0) * 1000))
+            for t in self.targets {
+                switch t.target {
+                case .gamma(let id):
+                    let ok = self.blackOutGamma(id)
+                    self.log("blank: \(t.label) \(ok ? "ok" : "FAIL")")
+                case .displayServices(let id):
+                    let ok = DisplayServicesSetBrightness(id, 0) == 0
+                    self.log("blank: \(t.label) \(ok ? "ok" : "FAIL")")
+                case .ddc:
+                    break // DDC backlight-off handled in a later step
+                }
+            }
+            self.log(String(format: "blank: done in %.0fms",
+                            Date().timeIntervalSince(t0) * 1000))
             DispatchQueue.main.async { completion?() }
         }
     }
@@ -90,9 +92,9 @@ final class DisplayController {
         }
     }
 
-    /// Synchronous restore for `applicationWillTerminate`. Critical:
-    /// without this, gamma changes survive process death and the user is
-    /// stuck with a black screen until they log out.
+    /// Synchronous restore for `applicationWillTerminate`. Critical: without
+    /// this, gamma changes survive process death and the user is stuck with
+    /// a black screen until they log out.
     func restoreSync() {
         workQueue.sync { performRestore() }
     }
@@ -102,155 +104,122 @@ final class DisplayController {
     private func performRefresh() {
         var collected: [TargetInfo] = []
 
-        // 1. DDC for external monitors. Best-effort — may silently fail
-        //    on USB-C/HDMI adapter setups, the gamma path below covers us.
-        for (i, service) in Arm64DDC.discoverExternalServices().enumerated() {
-            collected.append(TargetInfo(target: .ddc(service), label: "DDC #\(i)"))
+        // DDC services are only needed in DDC mode. (Discovery also leaks a
+        // few io_service_t handles by design — skip it when unused.)
+        if mode == .ddcBacklightOff {
+            for (i, service) in Arm64DDC.discoverExternalServices().enumerated() {
+                collected.append(TargetInfo(target: .ddc(service), label: "DDC #\(i)"))
+            }
         }
 
-        // 2. Per-display strategy by built-in vs external.
         for id in activeDisplayIDs() {
             if CGDisplayIsBuiltin(id) != 0,
                DisplayServicesCanChangeBrightness(id) != 0 {
-                collected.append(TargetInfo(target: .displayServices(id),
-                                            label: "DS #\(id)"))
+                collected.append(TargetInfo(target: .displayServices(id), label: "DS #\(id)"))
             } else {
-                collected.append(TargetInfo(target: .gamma(id),
-                                            label: "Gamma #\(id)"))
+                collected.append(TargetInfo(target: .gamma(id), label: "Gamma #\(id)"))
             }
         }
         targets = collected
-        log("refreshTargets: " + targets.map { $0.label }.joined(separator: ", "))
+        log("refreshTargets[\(mode.rawValue)]: " + targets.map { $0.label }.joined(separator: ", "))
     }
 
     private func performRestore() {
         performRefresh()
-        if targets.isEmpty { return }
-        writeAllParallel(normalized: savedNormalizedBrightness, label: "restore")
-        // After restoring brightness, let macOS reset any gamma we touched
-        // back to the calibrated profile. This is gentler than reapplying
-        // our snapshot table, which may have been stale.
-        CGDisplayRestoreColorSyncSettings()
+
+        // gamma: replay the exact table captured before blanking.
+        var hasGammaTarget = false
+        var restoredAnyGamma = false
+        for t in targets {
+            guard case .gamma(let id) = t.target else { continue }
+            hasGammaTarget = true
+            if let table = savedGamma[id], applyGamma(table, to: id) {
+                restoredAnyGamma = true
+                log("restore: gamma #\(id) replayed (\(table.red.count) pts)")
+            }
+        }
+        // Only reset to the calibrated profile if we have gamma displays but
+        // no snapshot to replay (e.g. nothing was captured).
+        if hasGammaTarget && !restoredAnyGamma {
+            CGDisplayRestoreColorSyncSettings()
+            log("restore: no gamma snapshot, fell back to ColorSync reset")
+        }
+
+        // DisplayServices (built-in) brightness back to captured value.
+        for (id, value) in savedDSBrightness {
+            _ = DisplayServicesSetBrightness(id, Float(value))
+            log("restore: DS #\(id) → \(value)")
+        }
+
         savedGamma.removeAll()
+        savedDSBrightness.removeAll()
     }
 
-    /// Reads brightness from a DisplayServices target. Avoids DDC reads —
-    /// those are pathologically slow on many panels (6s observed) and we
-    /// rarely have an Apple display *and* an external on the same setup
-    /// at different brightness anyway.
+    /// Snapshot built-in panel brightness via DisplayServices (fast, exact).
+    /// Per-id guard: never overwrite an existing snapshot with a blanked (0)
+    /// value on a repeated blank.
     private func snapshotCurrentBrightness() {
         for t in targets {
-            if case .displayServices = t.target,
-               let current = read(target: t.target),
-               current > 0.05 {
-                savedNormalizedBrightness = current
-                defaults.set(current, forKey: savedBrightnessKey)
-                log("blank: snapshotted brightness \(current) from \(t.label)")
-                return
+            guard case .displayServices(let id) = t.target else { continue }
+            if savedDSBrightness[id] != nil { continue }
+            var value: Float = 0
+            if DisplayServicesGetBrightness(id, &value) == 0, value > 0.05 {
+                savedDSBrightness[id] = Double(value)
+                log("blank: snapshotted DS #\(id) brightness \(value)")
             }
         }
     }
 
-    /// For every gamma target, save the current calibration table so we
-    /// can restore exactly what the user had (including any ColorSync
-    /// profile they've selected) when we un-blank.
+    /// Snapshot the current gamma table for every gamma display, so restore
+    /// can replay it exactly. Per-id guard prevents overwriting a good
+    /// snapshot with an already-blacked table.
     private func snapshotCurrentGamma() {
         for t in targets {
             guard case .gamma(let id) = t.target else { continue }
-            if savedGamma[id] != nil { continue } // already snapped
-            let capacity = Int(CGDisplayGammaTableCapacity(id))
-            guard capacity > 0 else { continue }
-            var red = [CGGammaValue](repeating: 0, count: capacity)
-            var green = [CGGammaValue](repeating: 0, count: capacity)
-            var blue = [CGGammaValue](repeating: 0, count: capacity)
-            var sampleCount: UInt32 = 0
-            let err = CGGetDisplayTransferByTable(
-                id, UInt32(capacity),
-                &red, &green, &blue,
-                &sampleCount
-            )
-            guard err == .success, sampleCount > 0 else { continue }
-            savedGamma[id] = GammaTable(
-                red: Array(red.prefix(Int(sampleCount))),
-                green: Array(green.prefix(Int(sampleCount))),
-                blue: Array(blue.prefix(Int(sampleCount)))
-            )
+            if savedGamma[id] != nil { continue }
+            if let table = captureGamma(id) { savedGamma[id] = table }
         }
     }
 
-    private func writeAllParallel(normalized: Double, label: String) {
-        let group = DispatchGroup()
-        let writeQueue = DispatchQueue(label: "com.anson.RemoteBlack.write",
-                                       qos: .userInitiated,
-                                       attributes: .concurrent)
-        for t in targets {
-            group.enter()
-            writeQueue.async { [weak self] in
-                defer { group.leave() }
-                guard let self else { return }
-                let s = Date()
-                let ok = self.write(target: t.target, normalized: normalized)
-                let ms = Date().timeIntervalSince(s) * 1000
-                self.log(String(format: "%@: %@ → %.2f (%@, %.0fms)",
-                                label, t.label, normalized,
-                                ok ? "ok" : "FAIL", ms))
-            }
-        }
-        group.wait()
+    // MARK: - Gamma primitives
+
+    /// Read the current gamma transfer table as a Core `GammaTable`.
+    private func captureGamma(_ id: CGDirectDisplayID) -> GammaTable? {
+        let capacity = Int(CGDisplayGammaTableCapacity(id))
+        guard capacity > 0 else { return nil }
+        var r = [CGGammaValue](repeating: 0, count: capacity)
+        var g = [CGGammaValue](repeating: 0, count: capacity)
+        var b = [CGGammaValue](repeating: 0, count: capacity)
+        var n: UInt32 = 0
+        guard CGGetDisplayTransferByTable(id, UInt32(capacity), &r, &g, &b, &n) == .success,
+              n > 0 else { return nil }
+        let c = Int(n)
+        return GammaTable(red: Array(r.prefix(c)),
+                          green: Array(g.prefix(c)),
+                          blue: Array(b.prefix(c)))
     }
 
-    private func read(target: Target) -> Double? {
-        switch target {
-        case .ddc(let service):
-            guard let (current, maxV) = Arm64DDC.getBrightness(service: service),
-                  maxV > 0 else { return nil }
-            return Double(current) / Double(maxV)
-        case .displayServices(let id):
-            var value: Float = 0
-            return DisplayServicesGetBrightness(id, &value) == 0 ? Double(value) : nil
-        case .gamma:
-            return nil
-        }
-    }
-
-    private func write(target: Target, normalized: Double) -> Bool {
-        let clamped = max(0.0, min(1.0, normalized))
-        switch target {
-        case .ddc(let service):
-            return Arm64DDC.setBrightness(service: service, value: UInt16(clamped * 100))
-        case .displayServices(let id):
-            return DisplayServicesSetBrightness(id, Float(clamped)) == 0
-        case .gamma(let id):
-            return writeGamma(displayID: id, normalized: clamped)
-        }
-    }
-
-    /// Apply a flat gamma table that scales every output pixel down. At
-    /// `normalized == 0` we send all-zeros (full black). At normalized 1
-    /// we restore the snapshotted calibration. Intermediate values are
-    /// supported but the menu only ever sends 0 or the saved level.
-    private func writeGamma(displayID id: CGDirectDisplayID, normalized: Double) -> Bool {
-        if normalized >= 0.999, let saved = savedGamma[id] {
-            let count = saved.red.count
-            return saved.red.withUnsafeBufferPointer { r in
-                saved.green.withUnsafeBufferPointer { g in
-                    saved.blue.withUnsafeBufferPointer { b in
-                        CGSetDisplayTransferByTable(
-                            id, UInt32(count),
-                            r.baseAddress, g.baseAddress, b.baseAddress
-                        ) == .success
-                    }
+    /// Replay an exact gamma table.
+    @discardableResult
+    private func applyGamma(_ t: GammaTable, to id: CGDirectDisplayID) -> Bool {
+        let count = t.red.count
+        return t.red.withUnsafeBufferPointer { r in
+            t.green.withUnsafeBufferPointer { g in
+                t.blue.withUnsafeBufferPointer { b in
+                    CGSetDisplayTransferByTable(id, UInt32(count),
+                                                r.baseAddress, g.baseAddress, b.baseAddress) == .success
                 }
             }
         }
-        // Black-out: a 2-entry ramp of all zeros is enough — the GPU
-        // interpolates and every output sample lands at 0.
+    }
+
+    /// Black out a display: a 2-entry all-zero ramp; the GPU interpolates so
+    /// every output sample lands at 0.
+    @discardableResult
+    private func blackOutGamma(_ id: CGDirectDisplayID) -> Bool {
         let zeros: [CGGammaValue] = [0.0, 0.0]
-        return zeros.withUnsafeBufferPointer { ptr in
-            CGSetDisplayTransferByTable(
-                id, 2,
-                ptr.baseAddress, ptr.baseAddress, ptr.baseAddress
-            ) == .success
+        return zeros.withUnsafeBufferPointer { p in
+            CGSetDisplayTransferByTable(id, 2, p.baseAddress, p.baseAddress, p.baseAddress) == .success
         }
     }
 
