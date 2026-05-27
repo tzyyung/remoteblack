@@ -15,11 +15,14 @@ final class MenuBarController {
     private let manualRestore: () -> Void
     private let toggleStatusPanel: () -> Void
     private let isStatusPanelVisible: () -> Bool
+    private let getDDCMode: () -> Bool
+    private let setDDCMode: (Bool) -> Void
     private let quit: () -> Void
 
     private var statusLabelItem: NSMenuItem!
     private var enabledItem: NSMenuItem!
     private var panelItem: NSMenuItem!
+    private var ddcItem: NSMenuItem!
     private var blankItem: NSMenuItem!
     private var restoreItem: NSMenuItem!
 
@@ -31,6 +34,8 @@ final class MenuBarController {
          manualRestore: @escaping () -> Void,
          toggleStatusPanel: @escaping () -> Void,
          isStatusPanelVisible: @escaping () -> Bool,
+         getDDCMode: @escaping () -> Bool,
+         setDDCMode: @escaping (Bool) -> Void,
          quit: @escaping () -> Void) {
         self.getEnabled = getEnabled
         self.setEnabled = setEnabled
@@ -40,6 +45,8 @@ final class MenuBarController {
         self.manualRestore = manualRestore
         self.toggleStatusPanel = toggleStatusPanel
         self.isStatusPanelVisible = isStatusPanelVisible
+        self.getDDCMode = getDDCMode
+        self.setDDCMode = setDDCMode
         self.quit = quit
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -64,6 +71,7 @@ final class MenuBarController {
 
         enabledItem.state = enabled ? .on : .off
         panelItem.state = isStatusPanelVisible() ? .on : .off
+        ddcItem.state = getDDCMode() ? .on : .off
     }
 
     /// Traffic-light status badge.
@@ -121,6 +129,12 @@ final class MenuBarController {
         panelItem.target = self
         menu.addItem(panelItem)
 
+        ddcItem = NSMenuItem(title: "真‧關背光 (DDC)",
+                             action: #selector(toggleDDC),
+                             keyEquivalent: "")
+        ddcItem.target = self
+        menu.addItem(ddcItem)
+
         menu.addItem(.separator())
 
         // The shortcuts shown here mirror the global Carbon hot-keys in
@@ -153,6 +167,11 @@ final class MenuBarController {
 
     @objc private func toggleEnabled() {
         setEnabled(!getEnabled())
+        refresh()
+    }
+
+    @objc private func toggleDDC() {
+        setDDCMode(!getDDCMode())
         refresh()
     }
 

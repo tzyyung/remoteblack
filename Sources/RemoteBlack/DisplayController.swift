@@ -54,6 +54,13 @@ final class DisplayController {
     var hasTargets: Bool { !targets.isEmpty }
     var targetCount: Int { targets.count }
 
+    /// Toggle between gamma-only (false) and DDC backlight-off (true).
+    /// Persisted; takes effect on the next blank/restore cycle.
+    var isDDCMode: Bool {
+        get { modeStore.mode == .ddcBacklightOff }
+        set { modeStore.mode = newValue ? .ddcBacklightOff : .gammaOnly }
+    }
+
     func blank(completion: (() -> Void)? = nil) {
         workQueue.async { [weak self] in
             guard let self else { return }

@@ -30,6 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             manualRestore: { [weak self] in self?.restore() },
             toggleStatusPanel: { [weak self] in self?.toggleStatusPanel() },
             isStatusPanelVisible: { [weak self] in self?.statusPanel.isVisible ?? false },
+            getDDCMode: { [weak self] in self?.display.isDDCMode ?? false },
+            setDDCMode: { [weak self] in self?.display.isDDCMode = $0 },
             quit: { NSApp.terminate(nil) }
         )
 
