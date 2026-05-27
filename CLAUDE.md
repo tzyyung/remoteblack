@@ -26,8 +26,10 @@ open build/RemoteBlack.app   # run without installing
 swift build -c release       # compile only, no .app bundle
 ```
 
-There is **no test target and no linter** — `swift build` is the only check.
-Verification is manual: launch the app, trigger a blank, confirm restore.
+`RemoteBlackCore` (pure logic: blank mode + snapshot persistence) has unit
+tests — run `swift test`. The display/IOKit code can't be unit-tested without
+hardware; verify it on-machine (launch the app, blank, confirm *exact* restore).
+No linter — `swift build` is the only style check.
 
 ### Why `setup-cert.sh` matters
 
@@ -48,7 +50,8 @@ closures — the components never reference each other directly.
 |---|---|
 | `AppDelegate.swift` | Orchestrator. Holds enabled/blanked/session state, connects monitor → display → UI, installs safety nets. |
 | `SessionMonitor.swift` | Polls every 1.5s for on-screen windows owned by `TeamViewer_Desktop` (the session render surfaces); fires `onStateChange` on edges only. See the file header for why process/socket presence does NOT work. |
-| `DisplayController.swift` | All brightness/blanking logic. Per-display strategy selection (see below). |
+| `DisplayController.swift` | All blanking/restore logic: mode selection, per-display gamma/DDC/DisplayServices, exact-restore snapshot + crash recovery. |
+| `Sources/RemoteBlackCore/` | Pure, unit-tested logic (Foundation only): `BlankMode`/`BlankModeStore` + `BlankSnapshot`/`SnapshotStore`. Shared by the app and `swift test`. |
 | `DDC/Arm64DDC.swift` | DDC/CI wire protocol over Apple Silicon I²C. Ported from MonitorControl (MIT). |
 | `Hotkey/HotkeyManager.swift` | Global ⌘⌃⌥B (blank) / ⌘⌃⌥R (restore) via Carbon. |
 | `MenuBar/MenuBarController.swift` | NSStatusItem + menu. Pure presentation, state via getter closures. |
@@ -57,33 +60,45 @@ closures — the components never reference each other directly.
 
 ### Blanking strategy (`DisplayController`)
 
-Per display, one of three targets is chosen each refresh:
+Two modes, toggled by the "真‧關背光 (DDC)" menu item (persisted as `blankMode`
+in UserDefaults via `RemoteBlackCore.BlankModeStore`; default = gamma-only):
 
-- **Built-in Apple panels** → `DisplayServices` private framework (true backlight off).
-- **External monitors** → DDC/CI **and** gamma table, both. DDC is the "right"
-  way (real backlight off) but unreliable — cheap USB-C→HDMI adapters strip the
-  I²C channel and writes return success without reaching the panel. Gamma is
-  the always-works safety net (host-side GPU, public Quartz API).
-- Anything else → gamma.
+- **gamma-only (default)** — external displays are blanked with a host-side
+  gamma table set to 0; the monitor's hardware (DDC) brightness is never
+  touched, so it cannot be left wrong. Built-in Apple panels use
+  `DisplayServices` (fast, exact). DDC is not even discovered in this mode.
+- **DDC backlight-off (opt-in)** — gamma=0 first (instant, for privacy), then
+  the external backlights are turned off via DDC for a truly dark panel.
 
-On blank: snapshot current brightness + gamma tables, then write 0 to all
-targets in parallel. On restore: write saved brightness, then
-`CGDisplayRestoreColorSyncSettings()` to let macOS reapply the calibrated
-profile (gentler than replaying a possibly-stale snapshot).
+Restore is **exact**, not a profile reset. Before blanking, the current gamma
+table (and, in DDC mode, each external's raw brightness; plus any built-in
+brightness) is snapshotted in memory AND persisted to
+`~/Library/Application Support/RemoteBlack/blank-state.plist`. Restore replays
+the captured gamma via `CGSetDisplayTransferByTable` and writes brightnesses
+back to their exact pre-blank values. `CGDisplayRestoreColorSyncSettings()` is
+only a fallback when no gamma snapshot exists.
 
-### Restore safety nets — do not weaken these
+The snapshot guards (`if saved… != nil { continue }`) are load-bearing: never
+re-capture while already blanked, or you'd save the all-black table as "good"
+and restore to black.
 
-A gamma table set to black **survives process death**. If the app dies while
-blanked, the user is stuck staring at black with no way out. Four guards exist:
+### Restore & crash recovery — do not weaken these
 
-1. `CGDisplayRestoreColorSyncSettings()` on launch (recover from a prior crash).
+The persisted snapshot exists so a crash while blanked can be recovered. Guards:
+
+1. `display.restoreOnLaunch()` on launch — replays the persisted snapshot
+   exactly *before* session monitoring starts, then clears it. (Empirically
+   this macOS auto-resets **gamma** when the setting process dies, so gamma-mode
+   crashes also self-heal — but **DDC backlight-off persists across death**, so
+   launch restore is essential there.)
 2. `applicationWillTerminate` → `display.restoreSync()` (**synchronous** — the
    process exits the moment it returns, so async would never run).
-3. POSIX signal handlers (SIGTERM/SIGINT/SIGHUP) that reset gamma and `_exit(0)`.
+3. POSIX signal handlers (SIGTERM/SIGINT/SIGHUP) → `CGDisplayRestoreColorSyncSettings()`
+   + `_exit(0)`. A signal handler can't safely do file IO or DDC writes, so this
+   is only the coarse emergency gamma reset.
 4. Global Carbon hot-keys for manual emergency restore.
 
-When touching shutdown/restore paths, preserve all four. Any async restore on a
-termination path is a bug.
+Any async restore on a termination path is a bug.
 
 ## Non-obvious implementation notes
 
@@ -93,12 +108,15 @@ termination path is a bug.
 - **`Arm64DDC.discoverExternalServices()` intentionally leaks `io_service_t`
   handles** — releasing them made `IOAVService` writes return success without
   dimming the panel. Don't add `IOObjectRelease` inside the discover loop.
-- **DDC reads are avoided** (only DisplayServices is read for the brightness
-  snapshot) — DDC reads are pathologically slow (~6s observed) on many panels.
+- **DDC is opt-in; its reads are slow** (~seconds). In DDC mode the
+  backlight-off pass runs *after* the instant gamma blank and captures
+  brightness in the background, so the slow reads aren't seen. The snapshot is
+  persisted *before* zeroing backlights so a mid-blank crash can still recover.
+  Default gamma-only mode never touches DDC.
 - **DisplayServices** is a private framework linked via `-F
   /System/Library/PrivateFrameworks` (see `Package.swift` `unsafeFlags`).
-- **No sandbox** (`RemoteBlack.entitlements`) — required for `pgrep`, private
-  IOKit, and gamma APIs.
+- **No sandbox** (`RemoteBlack.entitlements`) — required for private IOKit
+  (DDC), DisplayServices, and unrestricted CoreGraphics window-list + gamma APIs.
 - Audible cues (`Tink` on blank, `Glass` on restore) fire because once gamma=0
   the screen shows nothing — the cue is the only feedback during blanking.
 - Session detection keys on the on-screen render windows of
