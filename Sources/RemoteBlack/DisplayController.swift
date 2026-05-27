@@ -42,6 +42,7 @@ final class DisplayController {
     private var targets: [TargetInfo] = []
     private var savedGamma: [CGDirectDisplayID: GammaTable] = [:]
     private var savedDSBrightness: [CGDirectDisplayID: Double] = [:]
+    private var savedDDC: [Int: Int] = [:]   // DDC service index -> raw VCP brightness
     private var reconfigCallbackInstalled = false
     private let snapshotStore = SnapshotStore(fileURL: SnapshotStore.defaultURL())
 
@@ -68,21 +69,42 @@ final class DisplayController {
             // snapshot with an already-blacked table on a repeated blank.
             self.snapshotCurrentBrightness()
             self.snapshotCurrentGamma()
+
+            // Pass 1 — instant blank: gamma (+ built-in DisplayServices).
             for t in self.targets {
                 switch t.target {
                 case .gamma(let id):
-                    let ok = self.blackOutGamma(id)
-                    self.log("blank: \(t.label) \(ok ? "ok" : "FAIL")")
+                    self.log("blank: \(t.label) \(self.blackOutGamma(id) ? "ok" : "FAIL")")
                 case .displayServices(let id):
-                    let ok = DisplayServicesSetBrightness(id, 0) == 0
-                    self.log("blank: \(t.label) \(ok ? "ok" : "FAIL")")
+                    self.log("blank: \(t.label) \(DisplayServicesSetBrightness(id, 0) == 0 ? "ok" : "FAIL")")
                 case .ddc:
-                    break // DDC backlight-off handled in a later step
+                    break
                 }
             }
-            // Persist the pre-blank snapshot so a crash while blanked can be
-            // recovered exactly on next launch.
+
+            // Pass 2 (DDC mode only) — capture each external's current
+            // brightness and PERSIST, *then* zero the backlights. Capturing
+            // and saving before zeroing means a crash mid-way can still
+            // recover exact brightness. DDC reads are slow (~seconds) but the
+            // screen is already dark from gamma, so the delay isn't seen.
+            var ddcServices: [(Int, IOAVService)] = []
+            var ddcIdx = 0
+            for t in self.targets {
+                guard case .ddc(let service) = t.target else { continue }
+                let idx = ddcIdx; ddcIdx += 1
+                ddcServices.append((idx, service))
+                if self.savedDDC[idx] == nil,
+                   let (current, _) = Arm64DDC.getBrightness(service: service) {
+                    self.savedDDC[idx] = Int(current)
+                    self.log("blank: DDC #\(idx) captured brightness \(current)")
+                }
+            }
+            // Persist the pre-blank snapshot (gamma + DDC + built-in) so a
+            // crash while blanked can be recovered exactly on next launch.
             try? self.snapshotStore.save(self.currentSnapshot())
+            for (idx, service) in ddcServices {
+                self.log("blank: DDC #\(idx) → 0 \(Arm64DDC.setBrightness(service: service, value: 0) ? "ok" : "FAIL")")
+            }
             self.log(String(format: "blank: done in %.0fms",
                             Date().timeIntervalSince(t0) * 1000))
             DispatchQueue.main.async { completion?() }
@@ -131,7 +153,19 @@ final class DisplayController {
                 _ = DisplayServicesSetBrightness(db.displayID, Float(db.normalized))
                 log("launch-restore: DS #\(db.displayID) → \(db.normalized)")
             }
-            // DDC launch restore is added together with DDC mode.
+            // DDC (DDC-mode crash recovery): backlight-off is a monitor
+            // hardware setting that DOES persist across process death, so
+            // this is the path that genuinely un-darkens the panel. Map
+            // captured brightnesses back onto freshly-discovered services by
+            // index (best-effort; order is stable within a boot).
+            if snap.mode == BlankMode.ddcBacklightOff.rawValue {
+                let services = Arm64DDC.discoverExternalServices()
+                for sb in snap.ddcBrightness where sb.serviceIndex < services.count {
+                    _ = Arm64DDC.setBrightness(service: services[sb.serviceIndex],
+                                               value: UInt16(sb.rawCurrent))
+                    log("launch-restore: DDC #\(sb.serviceIndex) → \(sb.rawCurrent)")
+                }
+            }
             snapshotStore.clear()
         }
     }
@@ -188,8 +222,20 @@ final class DisplayController {
             log("restore: DS #\(id) → \(value)")
         }
 
+        // DDC (DDC mode): write each external's captured raw brightness back.
+        var ddcIdx = 0
+        for t in targets {
+            guard case .ddc(let service) = t.target else { continue }
+            let idx = ddcIdx; ddcIdx += 1
+            if let raw = savedDDC[idx] {
+                _ = Arm64DDC.setBrightness(service: service, value: UInt16(raw))
+                log("restore: DDC #\(idx) → \(raw)")
+            }
+        }
+
         savedGamma.removeAll()
         savedDSBrightness.removeAll()
+        savedDDC.removeAll()
         snapshotStore.clear()
     }
 
@@ -198,7 +244,7 @@ final class DisplayController {
         BlankSnapshot(
             mode: mode.rawValue,
             gamma: savedGamma.map { DisplayGamma(displayID: $0.key, table: $0.value) },
-            ddcBrightness: [],   // populated in DDC mode (later step)
+            ddcBrightness: savedDDC.map { ServiceBrightness(serviceIndex: $0.key, rawCurrent: $0.value) },
             displayServicesBrightness: savedDSBrightness.map {
                 DisplayBrightness(displayID: $0.key, normalized: $0.value)
             }
