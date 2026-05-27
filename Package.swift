@@ -12,9 +12,13 @@ let package = Package(
             name: "CDDCBridge",
             path: "Sources/CDDCBridge"
         ),
+        .target(
+            name: "RemoteBlackCore",
+            path: "Sources/RemoteBlackCore"
+        ),
         .executableTarget(
             name: "RemoteBlack",
-            dependencies: ["CDDCBridge"],
+            dependencies: ["CDDCBridge", "RemoteBlackCore"],
             path: "Sources/RemoteBlack",
             linkerSettings: [
                 .linkedFramework("IOKit"),
@@ -27,6 +31,11 @@ let package = Package(
                     "-framework", "DisplayServices"
                 ])
             ]
+        ),
+        .testTarget(
+            name: "RemoteBlackCoreTests",
+            dependencies: ["RemoteBlackCore"],
+            path: "Tests/RemoteBlackCoreTests"
         )
     ]
 )
