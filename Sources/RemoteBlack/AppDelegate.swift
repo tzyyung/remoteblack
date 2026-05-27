@@ -34,10 +34,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         monitor.onStateChange = { [weak self] active in
             guard let self else { return }
+            self.log("onStateChange(active=\(active)): enabled=\(self.enabled) isBlanked=\(self.isBlanked) lastSessionActive=\(self.lastSessionActive)")
             self.lastSessionActive = active
             self.refreshUI(lastEvent: active ? "session up" : "session down")
-            guard self.enabled else { return }
-            if active { self.blank() } else { self.restore() }
+            guard self.enabled else {
+                self.log("onStateChange: guarded out (enabled=false) — no blank/restore")
+                return
+            }
+            if active { self.blank(source: "session") } else { self.restore(source: "session") }
         }
         monitor.start()
 
@@ -53,7 +57,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         display.restoreSync()
     }
 
-    private func blank() {
+    private func blank(source: String = "manual") {
+        log("blank(source=\(source)): isBlanked \(isBlanked)→true lastSessionActive=\(lastSessionActive)")
         // Cue BEFORE we start the work — once gamma=0 is in effect the
         // user can't see anything else, so any audible signal needs to
         // fire while the speakers are still associated with a visible
@@ -64,7 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         display.blank { [weak self] in self?.refreshUI() }
     }
 
-    private func restore() {
+    private func restore(source: String = "manual") {
+        log("restore(source=\(source)): isBlanked \(isBlanked)→false lastSessionActive=\(lastSessionActive)")
         NSSound(named: "Glass")?.play()
         isBlanked = false
         display.restore { [weak self] in
@@ -102,5 +108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 _exit(0)
             }
         }
+    }
+
+    private func log(_ message: String) {
+        FileHandle.standardError.write(Data("[RemoteBlack] \(message)\n".utf8))
     }
 }
