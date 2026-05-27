@@ -43,6 +43,7 @@ final class DisplayController {
     private var savedGamma: [CGDirectDisplayID: GammaTable] = [:]
     private var savedDSBrightness: [CGDirectDisplayID: Double] = [:]
     private var reconfigCallbackInstalled = false
+    private let snapshotStore = SnapshotStore(fileURL: SnapshotStore.defaultURL())
 
     init() {
         workQueue.sync { performRefresh() }
@@ -79,6 +80,9 @@ final class DisplayController {
                     break // DDC backlight-off handled in a later step
                 }
             }
+            // Persist the pre-blank snapshot so a crash while blanked can be
+            // recovered exactly on next launch.
+            try? self.snapshotStore.save(self.currentSnapshot())
             self.log(String(format: "blank: done in %.0fms",
                             Date().timeIntervalSince(t0) * 1000))
             DispatchQueue.main.async { completion?() }
@@ -153,6 +157,19 @@ final class DisplayController {
 
         savedGamma.removeAll()
         savedDSBrightness.removeAll()
+        snapshotStore.clear()
+    }
+
+    /// Assemble the in-memory snapshot into a persistable `BlankSnapshot`.
+    private func currentSnapshot() -> BlankSnapshot {
+        BlankSnapshot(
+            mode: mode.rawValue,
+            gamma: savedGamma.map { DisplayGamma(displayID: $0.key, table: $0.value) },
+            ddcBrightness: [],   // populated in DDC mode (later step)
+            displayServicesBrightness: savedDSBrightness.map {
+                DisplayBrightness(displayID: $0.key, normalized: $0.value)
+            }
+        )
     }
 
     /// Snapshot built-in panel brightness via DisplayServices (fast, exact).
